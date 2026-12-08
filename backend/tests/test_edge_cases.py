@@ -29,11 +29,11 @@ class TestValidateAnswer:
     def test_likert_rejected(self, v):
         assert validate_answer(LIKERT, v)[1] is not None
 
-    @pytest.mark.parametrize("v", [0, 5.5, 16])
+    @pytest.mark.parametrize("v", [0, 5.5, 9.5, 12])
     def test_sleep_ok(self, v):
         assert validate_answer(SLEEP, v) == (v, None)
 
-    @pytest.mark.parametrize("v", [-5, 16.01, 1_000_000, math.nan, math.inf, True, "8", None])
+    @pytest.mark.parametrize("v", [-5, 12.01, 13, 16, 1_000_000, math.nan, math.inf, True, "8", None])
     def test_sleep_rejected(self, v):
         assert validate_answer(SLEEP, v)[1] is not None
 

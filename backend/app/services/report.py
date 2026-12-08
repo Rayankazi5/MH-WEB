@@ -1,41 +1,9 @@
 """
-On-demand clinical report generator — assembles 4-week patient data and
-calls Claude to produce a structured report for the clinician portal.
-Falls back to rule-based generation when no API key is configured.
+On-demand clinical report generator — assembles 4-week patient data into a
+structured report for the clinician portal, using fixed templates (no LLM):
+the same data always gives the same report, and nothing leaves the server.
 """
 from __future__ import annotations
-
-import json
-import re
-from typing import Optional
-
-REPORT_SYSTEM_PROMPT = """You are a clinical documentation assistant supporting a licensed mental health clinician.
-Generate a structured clinical report based on a patient's behavioral tracking data.
-
-STRICT RULES:
-1. Output ONLY valid JSON with the exact keys specified below.
-2. Write in neutral, third-person clinical language. No diagnosis. No prediction.
-3. Use phrases like "Patient reported...", "Data indicates...", "Clinician attention recommended..."
-4. Do NOT reproduce any raw journal text verbatim.
-5. Do NOT include disclaimers, preambles, or extra keys.
-6. Never name DSM diagnoses. Describe observable patterns only.
-7. Session focus recommendations must be concrete, actionable, and tied directly to the data.
-
-OUTPUT FORMAT (strict JSON, no markdown fences):
-{
-  "executive_summary": "2-3 sentence overview of patient status this period.",
-  "domain_notes": {
-    "depressive": "One clinical sentence.",
-    "anxious": "One clinical sentence.",
-    "obsessive": "One clinical sentence.",
-    "trauma": "One clinical sentence.",
-    "interpersonal": "One clinical sentence."
-  },
-  "behavioral_highlights": ["Observation 1.", "Observation 2.", "Observation 3."],
-  "journal_summary": "One sentence on journal theme patterns, or omit if no data.",
-  "flags_summary": "One sentence on dissonance flags, or 'No active flags this period.'",
-  "session_focus_recommendations": ["Recommendation 1.", "Recommendation 2.", "Recommendation 3."]
-}"""
 
 from app.engine.profiles import PROFILE_KEYS, PROFILE_LABELS
 
@@ -54,70 +22,6 @@ def _type_name(pt: dict) -> str:
     if pt["primary"] == "mixed":
         return f'Mixed ({", ".join(pt["joint_labels"])})'
     return pt["primary_label"]
-
-
-def _build_report_prompt(ctx: dict) -> str:
-    domain_lines = json.dumps(ctx["domain_scores"], indent=2)
-
-    theme_lines = "\n".join(
-        f'  - {k.replace("journal_", "").replace("_", " ").title()}: {v:.2f} frequency'
-        for k, v in ctx.get("journal_themes", {}).items()
-    ) or "  No journal data available"
-
-    flag_lines = "\n".join(
-        f'  - [{f["severity"].upper()}] {f["flag_type"]}: self-report={f["self_report_val"]} / signal={f["signal_val"]}'
-        for f in ctx.get("open_flags", [])
-    ) or "  No active flags"
-
-    protective_lines = "\n".join(
-        f'  - {f["label"]}: {f["value"]} (strength: {f["strength"]})'
-        for f in ctx.get("protective_factors", [])
-    ) or "  No data"
-
-    questionnaire_lines = "\n".join(
-        f'  - {r["question_text"]}: {r["answer_label"]}'
-        for r in ctx.get("notable_responses", [])
-    ) or "  No items answered above 'Not at all'"
-
-    pt = ctx.get("patient_type")
-    if pt:
-        type_line = _type_name(pt) + (
-            f' (also elevated: {", ".join(pt["secondary_labels"])})' if pt["secondary_labels"] else ""
-        )
-        if pt["at_risk"]:
-            detail = "; ".join(f'{d["label"]}: {d["answer"]}' for d in pt.get("safety_details", [])) \
-                or ", ".join(pt["safety_items"])
-            type_line = f"AT RISK — {detail}. " + type_line
-    else:
-        type_line = "Not yet identified"
-
-    avg_rt = ctx.get("avg_rt_ms")
-    rt_note = f"{avg_rt:,}ms" if avg_rt else "N/A"
-    adherence = ctx.get("adherence", {})
-
-    return f"""Generate a clinical report for the following patient data.
-
-REPORT PERIOD: {ctx["period_start"]} to {ctx["period_end"]}
-SESSIONS COMPLETED: {adherence.get("completed", 0)} (abstained: {adherence.get("abstained", 0)})
-AVERAGE RESPONSE TIME: {rt_note}
-
-PATIENT TYPE (from the latest check-in): {type_line}
-
-PATIENT-TYPE SCORES (0.0 = low concern, 1.0 = high concern; elevated at 0.33+; includes trend vs previous period):
-{domain_lines}
-
-PROTECTIVE FACTORS (from most recent session):
-{protective_lines}
-
-JOURNAL THEMES (keyword clusters — not verbatim text):
-{theme_lines}
-JOURNAL SENTIMENT (avg, 0=positive 1=negative): {ctx.get("avg_sentiment", "N/A")}
-
-OPEN DISSONANCE FLAGS:
-{flag_lines}
-
-NOTABLE QUESTIONNAIRE RESPONSES (items answered above 'Not at all', most recent scored session):
-{questionnaire_lines}"""
 
 
 def _rule_based_report(ctx: dict) -> dict:
@@ -210,33 +114,7 @@ def _rule_based_report(ctx: dict) -> dict:
 
 
 def generate_report(ctx: dict) -> dict:
-    try:
-        from app.config import get_settings
-        settings = get_settings()
-        if not settings.anthropic_api_key:
-            return _rule_based_report(ctx)
-
-        import anthropic
-        client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
-        message = client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=1000,
-            temperature=0.2,
-            system=REPORT_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": _build_report_prompt(ctx)}],
-        )
-        raw = message.content[0].text.strip()
-        cleaned = re.sub(r"```json|```", "", raw).strip()
-        parsed = json.loads(cleaned)
-        required = {
-            "executive_summary", "domain_notes", "behavioral_highlights",
-            "journal_summary", "flags_summary", "session_focus_recommendations",
-        }
-        if not required.issubset(parsed.keys()):
-            return _rule_based_report(ctx)
-        return parsed
-    except Exception:
-        return _rule_based_report(ctx)
+    return _rule_based_report(ctx)
 
 
 def build_report_context(db, patient_id, weeks: int = 4) -> dict:
@@ -361,7 +239,7 @@ def build_report_context(db, patient_id, weeks: int = 4) -> dict:
             {k: f[k] for k in ("label", "value", "strength")} for f in _protective(response_map)
         ]
 
-        PHQ_LABELS = ["Not at all", "Several days", "More than half the days", "Nearly every day"]
+        from app.engine.questions import answer_label
         question_map = ALL_QUESTIONS
 
         for r in responses:
@@ -372,7 +250,7 @@ def build_report_context(db, patient_id, weeks: int = 4) -> dict:
                         q_info = question_map.get(r.question_key, {})
                         notable_responses.append({
                             "question_text": q_info.get("text", r.question_key),
-                            "answer_label": PHQ_LABELS[idx],
+                            "answer_label": answer_label(r.question_key, idx),
                         })
                 except (ValueError, TypeError, IndexError):
                     pass

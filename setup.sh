@@ -50,9 +50,12 @@ echo "  Installed $(pip list | wc -l | tr -d ' ') packages"
 
 # ── 5. .env ───────────────────────────────────────────────────────────────────
 step "Creating .env"
-if [ ! -f "$ROOT/.env" ]; then
+# Only on first setup: re-running must never touch an existing .env — a new
+# JOURNAL_ENCRYPTION_KEY would make every existing journal entry unreadable.
+if [ -f "$ROOT/.env" ]; then
+  echo "  .env already exists — leaving it unchanged"
+else
   cp "$ROOT/.env.example" "$ROOT/.env"
-fi
 
 SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_hex(32))")
 INTERNAL_SECRET=$(python3 -c "import secrets; print(secrets.token_hex(16))")
@@ -61,16 +64,17 @@ JOURNAL_KEY=$(python3 -c "import os, base64; print(base64.b64encode(os.urandom(3
 # Update keys (macOS sed needs -i '')
 sed -i '' "s|change_this_to_a_secure_random_string_in_production|$SECRET_KEY|" "$ROOT/.env"
 sed -i '' "s|change_this_internal_secret_in_production|$INTERNAL_SECRET|" "$ROOT/.env"
-sed -i '' "s|JOURNAL_ENCRYPTION_KEY=|JOURNAL_ENCRYPTION_KEY=$JOURNAL_KEY|" "$ROOT/.env"
+sed -i '' "s|^JOURNAL_ENCRYPTION_KEY=$|JOURNAL_ENCRYPTION_KEY=$JOURNAL_KEY|" "$ROOT/.env"  # only if empty
 # Point to local postgres (no Docker)
 sed -i '' "s|DATABASE_URL=.*|DATABASE_URL=postgresql://insight:insight_dev@localhost:5432/insight_navigator|" "$ROOT/.env"
+sed -i '' "s|POSTGRES_USER=.*|POSTGRES_USER=insight|" "$ROOT/.env"
+sed -i '' "s|POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=insight_dev|" "$ROOT/.env"
+sed -i '' "s|POSTGRES_DB=.*|POSTGRES_DB=insight_navigator|" "$ROOT/.env"
 # Patient app and dashboard point to local backend
 sed -i '' "s|EXPO_PUBLIC_API_URL=.*|EXPO_PUBLIC_API_URL=http://localhost:8000|" "$ROOT/.env"
 sed -i '' "s|VITE_API_URL=.*|VITE_API_URL=http://localhost:8000|" "$ROOT/.env"
 
 echo "  .env written"
-if ! grep -q "ANTHROPIC_API_KEY=." "$ROOT/.env"; then
-  warn "ANTHROPIC_API_KEY is empty — narrative generation will fail. Add it to .env when ready."
 fi
 
 # ── 6. Alembic migrations ─────────────────────────────────────────────────────

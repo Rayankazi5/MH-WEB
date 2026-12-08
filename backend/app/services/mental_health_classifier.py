@@ -1,73 +1,107 @@
 """
-Remote Hugging Face Inference API client for a fine-tuned mental-health
-risk classifier.
+Mental-health risk classifier, run on this server (no third-party API).
 
-Model:  SajjadIslam/multiMentalRoBERTA-6-class (Apache-2.0, RoBERTa-based)
-Labels: stress, anxiety, depression, ptsd, suicidal, none
+Model:  SajjadIslam/multiMentalRoBERTA-6-class (Apache-2.0, RoBERTa-large)
+Labels: anxiety, depression, ptsd, suicide, stress, none
 Paper:  "multiMentalRoBERTa: A Fine-tuned Multiclass Classifier for Mental
         Health Disorder" (IEEE BigData 2025) — https://arxiv.org/abs/2511.04698
 
-This is a community research model, not clinically validated for this
-application. Its scores are treated as a soft, informational signal only:
-merged into the journal entry's keyword_vector (prefixed "mh_") for
-clinician visibility, and used to raise a safety flag when the
-"suicidal" label is high-confidence (see app/engine/dissonance.py). They
-are intentionally NOT wired into the validated PHQ-9-based domain-score
-weights in app/engine/weights.json — recalibrating those is a clinical
-decision, not an engineering one.
+Patient text is classified in memory and never leaves this machine; only the
+six probabilities are kept (merged into the journal's keyword_vector with an
+"mh_" prefix). The model's "suicide" label is reported as "suicidal", the key
+the safety rule in app/engine/dissonance.py checks.
 
-Runs via the HF Inference API rather than a local download, so it needs
-HF_API_TOKEN set and network access at call time. A cold start on a
-low-traffic community model can take tens of seconds, so this must only
-ever be called from the async internal scoring job — never from a
-patient-facing request path (see its one call site in app/engine/scoring.py).
+This is a community research model, not clinically validated for this
+application. Its scores are a soft, informational signal only: shown to
+clinicians, and used to raise a safety flag when "suicidal" is high-confidence.
+They are intentionally NOT wired into the questionnaire-based weights in
+app/engine/weights.json — recalibrating those is a clinical decision.
+
+Supply chain: the weights are pinned to one reviewed commit and loaded from
+safetensors only (no pickle), so an upstream change can't alter behaviour.
+
+Loading takes ~5–15 s and ~1.5–2 GB of RAM, so the model is loaded lazily on
+first use and kept in memory. Call this only from the background scoring job,
+never from a patient-facing request (see its call sites in app/engine/scoring.py).
+Set MH_CLASSIFIER=off to disable it; scoring degrades gracefully without it.
 """
+from __future__ import annotations
+
+import logging
+import threading
 import time
 from typing import Optional
 
-import httpx
-
 from app.config import get_settings
 
+log = logging.getLogger(__name__)
+
 MODEL_ID = "SajjadIslam/multiMentalRoBERTA-6-class"
-API_URL = f"https://api-inference.huggingface.co/models/{MODEL_ID}"
-MAX_CHARS = 2000  # payload cap; the model itself truncates at 512 tokens
-REQUEST_TIMEOUT_SECONDS = 30.0
-COLD_START_RETRIES = 3
-COLD_START_BACKOFF_SECONDS = 5
+MODEL_REVISION = "4745b881ed94890c601cab135cb82451303a37f7"  # pinned commit
+MAX_TOKENS = 512  # RoBERTa's limit; longer text is truncated
+RETRY_AFTER_SECONDS = 600  # after a failed load (e.g. offline), try again later
 
 SUICIDAL_RISK_THRESHOLD = 0.5
+
+# Model label → key used in the rest of the app
+_LABEL_MAP = {"suicide": "suicidal"}
+
+_lock = threading.Lock()
+_model = None  # (tokenizer, model) once loaded
+_failed_at: Optional[float] = None
+
+
+def _load():
+    global _model, _failed_at
+    if _model is not None:
+        return _model
+    if _failed_at is not None and time.monotonic() - _failed_at < RETRY_AFTER_SECONDS:
+        return None
+    with _lock:
+        if _model is None:
+            try:
+                from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+                tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+                model = AutoModelForSequenceClassification.from_pretrained(
+                    MODEL_ID, revision=MODEL_REVISION, use_safetensors=True
+                )
+                model.eval()
+                _model, _failed_at = (tokenizer, model), None
+            except Exception:  # missing packages, no network on first download, bad cache…
+                log.exception("Mental-health classifier could not be loaded; continuing without it")
+                _failed_at = time.monotonic()
+    return _model
+
+
+def to_scores(id2label: dict, probs: list[float]) -> dict[str, float]:
+    """Model output → {app label: probability}."""
+    out = {}
+    for i, p in enumerate(probs):
+        label = str(id2label[i]).lower()
+        out[_LABEL_MAP.get(label, label)] = round(float(p), 4)
+    return out
 
 
 def classify_mental_health_risk(text: str) -> Optional[dict[str, float]]:
     """
-    Returns {label: probability} for all six classes, or None if the
-    token is missing, the text is empty, the call fails, or the model
-    never finished loading within the retry budget. Never raises —
-    callers should treat this as a best-effort signal.
+    {label: probability} for all six classes, or None when the classifier is
+    off, the text is empty, or the model isn't available. Never raises —
+    callers treat this as a best-effort signal.
     """
-    settings = get_settings()
-    token = settings.hf_api_token
-    if not token or not text or not text.strip():
+    if get_settings().mh_classifier.lower() != "local" or not text or not text.strip():
         return None
-
-    headers = {"Authorization": f"Bearer {token}"}
-    payload = {"inputs": text[:MAX_CHARS], "options": {"wait_for_model": True}}
-
+    loaded = _load()
+    if loaded is None:
+        return None
+    tokenizer, model = loaded
     try:
-        with httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS) as client:
-            for _ in range(COLD_START_RETRIES):
-                resp = client.post(API_URL, headers=headers, json=payload)
-                if resp.status_code == 503:
-                    # Serverless model is still cold-starting — back off and retry.
-                    time.sleep(COLD_START_BACKOFF_SECONDS)
-                    continue
-                resp.raise_for_status()
-                data = resp.json()
-                # Expected shape: [[{"label": "Stress", "score": 0.1}, ...]]
-                rows = data[0] if data and isinstance(data[0], list) else data
-                return {row["label"].lower(): round(float(row["score"]), 4) for row in rows}
-    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
-        return None
+        import torch
 
-    return None
+        with torch.inference_mode():
+            enc = tokenizer(text, truncation=True, max_length=MAX_TOKENS, return_tensors="pt")
+            probs = model(**enc).logits.softmax(dim=-1)[0].tolist()
+        return to_scores(model.config.id2label, probs)
+    except Exception:
+        log.exception("Mental-health classifier failed on one input")
+        return None

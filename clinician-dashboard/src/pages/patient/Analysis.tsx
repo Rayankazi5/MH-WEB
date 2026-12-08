@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api } from '../../services/api'
+import { api, type Explanation } from '../../services/api'
 import { useShell } from './Shell'
 
 const KEYWORDS = [
@@ -12,16 +12,10 @@ const KEYWORDS = [
   { key: 'overall', label: 'Overall', icon: '🗓️' },
 ]
 
-type ChatEntry = { label: string; response: string }
+type ChatEntry = { label: string; response: string; askTherapist?: boolean; scope?: string | null }
 
-// Patient-facing names for each patient type (clinical names stay clinician-side)
-const DOMAIN_LABELS: Record<string, string> = {
-  depressive: 'Mood & motivation',
-  anxious: 'Worry',
-  obsessive: 'Repetitive thoughts',
-  trauma: 'Upsetting memories',
-  interpersonal: 'Relationships',
-}
+const LEVEL_TEXT: Record<string, string> = { low: 'Low', mild: 'Mild', elevated: 'Elevated', high: 'High' }
+const AREA_CLR: Record<string, string> = { anxious: '#FB923C', obsessive: '#F87171', trauma: '#60A5FA', interpersonal: '#4ADE80' }
 
 // Names only what the patient reported: "self", "others" and/or "hopeless"
 function supportMessage(reasons: string[]): string {
@@ -36,7 +30,8 @@ function supportMessage(reasons: string[]): string {
 export default function PatientAnalysis() {
   const { c } = useShell()
 
-  const [scores, setScores] = useState<{ domain: string; score: number; date: string }[]>([])
+  const [explanation, setExplanation] = useState<Explanation | null>(null)
+  const [openArea, setOpenArea] = useState<string | null>(null)
   const [moodPoints, setMoodPoints] = useState<number[]>([])
   // From the server: 'none' (no check-in yet), 'ok', 'attention', or 'safety' (a safety answer)
   const [verdict, setVerdict] = useState<'none' | 'ok' | 'attention' | 'safety'>('none')
@@ -52,8 +47,8 @@ export default function PatientAnalysis() {
   const [error, setError] = useState('')
 
   useEffect(() => {
+    api.patient.explain().then(setExplanation).catch(() => {})
     api.patient.history().then(data => {
-      setScores(data)
       const mood = data
         .filter(d => d.domain === 'depressive')
         .slice(-7)
@@ -71,8 +66,8 @@ export default function PatientAnalysis() {
     setLoading(true)
     setError('')
     try {
-      const { response } = await api.patient.insight({ keyword: key })
-      setChat(prev => [...prev, { label, response }])
+      const r = await api.patient.insight({ keyword: key })
+      setChat(prev => [...prev, { label, response: r.response, askTherapist: r.ask_therapist, scope: r.scope }])
       setExplored(prev => new Set([...prev, key]))
     } catch {
       setError('Could not load insight. Try again in a moment.')
@@ -86,8 +81,8 @@ export default function PatientAnalysis() {
     setVentLoading(true)
     setError('')
     try {
-      const { response } = await api.patient.insight({ free_text: ventText.trim() })
-      setChat(prev => [...prev, { label: 'Your thoughts', response }])
+      const r = await api.patient.insight({ free_text: ventText.trim() })
+      setChat(prev => [...prev, { label: 'Your thoughts', response: r.response, askTherapist: r.ask_therapist, scope: r.scope }])
       setVentText('')
     } catch {
       setError('Could not process your message.')
@@ -104,19 +99,6 @@ export default function PatientAnalysis() {
   const ny = (v: number) => 90 - ((v - lo) / (hi - lo + 1)) * 76
   const W = 310
   const pts = chartData.map((v, i) => `${(i / Math.max(chartData.length - 1, 1)) * (W - 40) + 20},${ny(v)}`).join(' ')
-
-  // Domain breakdown for XAI
-  const domainMap: Record<string, number> = {}
-  for (const s of scores) {
-    domainMap[s.domain] = (domainMap[s.domain] ?? 0) + s.score
-  }
-  const domainCounts: Record<string, number> = {}
-  for (const s of scores) domainCounts[s.domain] = (domainCounts[s.domain] ?? 0) + 1
-  const domainAvg = Object.entries(domainMap).map(([d, total]) => ({
-    label: DOMAIN_LABELS[d] ?? d,
-    pct: Math.round((total / (domainCounts[d] ?? 1)) * 100),
-    clr: ({ depressive: c.pri, anxious: '#FB923C', obsessive: '#F87171', trauma: '#60A5FA', interpersonal: '#4ADE80' } as Record<string, string>)[d] ?? c.pri,
-  })).sort((a, b) => b.pct - a.pct)
 
   return (
     <div style={{ paddingTop: 6 }}>
@@ -185,8 +167,8 @@ export default function PatientAnalysis() {
         </div>
       </div>
 
-      {/* XAI domain breakdown */}
-      {domainAvg.length > 0 && (
+      {/* XAI: why each area scored what it did */}
+      {explanation && explanation.areas.length > 0 && (
         <div className="arx-card" style={{ padding: 0, overflow: 'hidden', marginBottom: 14 }}>
           <button onClick={() => setXaiOpen(!xaiOpen)} style={{
             width: '100%', padding: '18px 20px', background: 'transparent', border: 'none',
@@ -194,25 +176,79 @@ export default function PatientAnalysis() {
             cursor: 'pointer', color: c.txt, fontSize: 14, fontWeight: 700,
             fontFamily: "'Nunito', sans-serif",
           }}>
-            <span>🔍 Domain breakdown (XAI)</span>
+            <span>🔍 Why your areas look this way (XAI)</span>
             <span style={{ color: c.pri, display: 'inline-block', transform: xaiOpen ? 'rotate(180deg)' : 'none', transition: 'transform .2s' }}>▾</span>
           </button>
           {xaiOpen && (
             <div style={{ padding: '0 20px 20px', borderTop: `1px solid ${c.bdr}` }}>
-              <p style={{ color: c.txt3, fontSize: 12, marginTop: 12, marginBottom: 14 }}>
-                Average concern score per area (0 = low concern, 100 = high concern):
+              <p style={{ color: c.txt3, fontSize: 12, marginTop: 12, marginBottom: 14, lineHeight: 1.6 }}>
+                From your latest check-in. Each area is 0–100 (higher = more strain). Tap an area to see exactly
+                which answers added to it.{explanation.confidence !== null && ` Confidence: ${explanation.confidence}%.`}
               </p>
-              {domainAvg.map(({ label, pct, clr }) => (
-                <div key={label} style={{ marginBottom: 10 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
-                    <span style={{ color: c.txt2, fontSize: 12 }}>{label}</span>
-                    <span style={{ color: clr, fontSize: 12, fontWeight: 700 }}>{pct}</span>
+              {explanation.areas.map(a => {
+                const clr = AREA_CLR[a.area] ?? c.pri
+                const open = openArea === a.area
+                return (
+                  <div key={a.area} style={{ marginBottom: 12 }}>
+                    <button onClick={() => setOpenArea(open ? null : a.area)} aria-expanded={open} style={{
+                      width: '100%', background: 'transparent', border: 'none', padding: 0, cursor: 'pointer',
+                      textAlign: 'left', fontFamily: "'Nunito', sans-serif",
+                    }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4, gap: 8 }}>
+                        <span style={{ color: c.txt2, fontSize: 12 }}>
+                          {open ? '▾' : '▸'} {a.label}
+                          {a.guidance === 'therapist' && (
+                            <span style={{ marginLeft: 8, fontSize: 10, fontWeight: 700, color: '#60A5FA', background: 'rgba(96,165,250,.12)', borderRadius: 8, padding: '2px 7px' }}>
+                              🩺 Ask your therapist
+                            </span>
+                          )}
+                        </span>
+                        <span style={{ color: clr, fontSize: 12, fontWeight: 700, whiteSpace: 'nowrap' }}>{a.score} · {LEVEL_TEXT[a.level]}</span>
+                      </div>
+                      <div className="arx-prog">
+                        <div className="arx-prog-fill" style={{ width: `${a.score}%`, background: clr }} />
+                      </div>
+                    </button>
+                    {open && (
+                      <div style={{ padding: '10px 2px 4px', fontSize: 12, color: c.txt2 }}>
+                        {a.drivers.length === 0 && a.other_points === 0 && (
+                          <p style={{ margin: '0 0 8px', color: c.txt3 }}>Nothing added to this area — every related answer was “Never”.</p>
+                        )}
+                        {a.drivers.map(d => (
+                          <div key={d.item} style={{ display: 'grid', gridTemplateColumns: '1fr 56px', gap: 8, alignItems: 'center', marginBottom: 6 }}>
+                            <div>
+                              <div>{d.label}{d.answer && <span style={{ color: c.txt3 }}> — {d.answer}</span>}</div>
+                              <div style={{ height: 4, borderRadius: 2, background: c.bdr, marginTop: 3 }}>
+                                <div style={{ height: 4, borderRadius: 2, width: `${Math.min(100, d.points)}%`, background: clr }} />
+                              </div>
+                            </div>
+                            <span style={{ textAlign: 'right', color: clr, fontWeight: 700 }}>+{d.points.toFixed(1)}</span>
+                          </div>
+                        ))}
+                        {a.other_points > 0 && (
+                          <div style={{ display: 'flex', justifyContent: 'space-between', color: c.txt3, marginBottom: 6 }}>
+                            <span>Other answers</span><span>+{a.other_points.toFixed(1)}</span>
+                          </div>
+                        )}
+                        {a.helping.length > 0 && (
+                          <p style={{ margin: '6px 0', color: '#4ADE80' }}>✓ Going well: {a.helping.join(', ')}</p>
+                        )}
+                        {a.not_measured > 0 && (
+                          <p style={{ margin: '6px 0', color: c.txt3 }}>{a.not_measured} related signal{a.not_measured > 1 ? 's' : ''} not measured this time (e.g. no journal entry).</p>
+                        )}
+                        {a.guidance === 'therapist' && (
+                          <p style={{ margin: '8px 0 0', color: '#60A5FA' }}>
+                            🩺 We won't give general tips here — {a.guidance_reason ?? 'this is one for your therapist'}.
+                          </p>
+                        )}
+                      </div>
+                    )}
                   </div>
-                  <div className="arx-prog">
-                    <div className="arx-prog-fill" style={{ width: `${pct}%`, background: clr }} />
-                  </div>
-                </div>
-              ))}
+                )
+              })}
+              <p style={{ color: c.txt3, fontSize: 11, marginTop: 10, lineHeight: 1.5 }}>
+                The numbers add up exactly to each area's score. This is guidance, not a diagnosis.
+              </p>
             </div>
           )}
         </div>
@@ -255,7 +291,12 @@ export default function PatientAnalysis() {
           <div style={{ color: c.txt3, fontSize: 10, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '.06em', marginBottom: 8 }}>
             {entry.label}
           </div>
-          <p style={{ margin: 0, color: c.txt2, fontSize: 13, lineHeight: 1.7 }}>{entry.response}</p>
+          <p style={{ margin: 0, color: c.txt2, fontSize: 13, lineHeight: 1.7, whiteSpace: 'pre-line' }}>{entry.response}</p>
+          {entry.askTherapist && entry.scope !== 'crisis' && (
+            <div style={{ marginTop: 10, fontSize: 12, fontWeight: 700, color: '#60A5FA', background: 'rgba(96,165,250,.1)', borderRadius: 10, padding: '8px 10px' }}>
+              🩺 Ask your therapist — this is something to talk through with them.
+            </div>
+          )}
         </div>
       ))}
 

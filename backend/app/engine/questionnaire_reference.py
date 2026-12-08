@@ -24,7 +24,16 @@ flag when endorsed (see app/engine/dissonance.py).
 
 FREQUENCY_SCALE = {
     "min": 0, "max": 3,
-    "labels": ["Not at all", "Several days", "More than half the days", "Nearly every day"],
+    # Day counts out of the 7-day week every item asks about. Values (0–3) are what is
+    # stored and scored; only the wording shown to patients and clinicians lives here.
+    "labels": ["Never", "1–2 days", "3–5 days", "Almost every day"],
+}
+
+# For items whose wording has no time frame ("Are you having feelings of loneliness?"),
+# day counts don't fit, so they get plain frequency words. Same 0–3 values and scoring.
+GENERAL_SCALE = {
+    "min": 0, "max": 3,
+    "labels": ["Never", "Sometimes", "Often", "Nearly every single day"],
 }
 
 # Stage names, lowest to highest concern. Defined here so the reference and
@@ -41,6 +50,8 @@ REFERENCE_SOURCES = [
 
 
 def _item(key, text, area, stages, bsi=None, safety=False, qtype="likert", scale=FREQUENCY_SCALE):
+    if scale is FREQUENCY_SCALE and "week" not in text.lower():
+        scale = GENERAL_SCALE  # day counts only make sense when the question names the week
     return {
         "key": key, "type": qtype, "text": text, "scale": scale,
         "area": area, "stages": stages, "bsi_dimension": bsi, "safety": safety,
@@ -104,7 +115,7 @@ REFERENCE_ITEMS = [
     _item("subj_day_to_day", "What does your day-to-day look like at the moment?",
           "subjective", ["initial", "mild", "moderate", "severe"], qtype="text", scale=None),
     _item("sleep_hours", "On average, how many hours of sleep did you get per night this week?",
-          "subjective", ALL_STAGES, qtype="numeric", scale={"min": 0, "max": 16}),
+          "subjective", ALL_STAGES, qtype="numeric", scale={"min": 0, "max": 12}),
     _item("meals_per_day", "On average, how many meals did you eat per day this week?",
           "subjective", ALL_STAGES, qtype="numeric", scale={"min": 0, "max": 6}),
 ]
@@ -115,6 +126,11 @@ SLEEP_HIGH_HOURS = 12
 MEALS_LOW = 1.5
 
 REFERENCE_BY_KEY = {q["key"]: q for q in REFERENCE_ITEMS}
+
+
+def labels_for(key: str) -> list[str]:
+    """Answer wording for one item (it depends on whether the item names the week)."""
+    return ((REFERENCE_BY_KEY.get(key) or {}).get("scale") or {}).get("labels") or FREQUENCY_SCALE["labels"]
 
 # Clinician-facing wording for the safety items (used in flags and the At risk banner)
 SAFETY_LABELS = {

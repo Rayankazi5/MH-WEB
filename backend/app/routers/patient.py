@@ -522,9 +522,27 @@ def patient_insights(
     from app.engine.profiles import latest_checkin, safety_reasons
     latest_any = latest_checkin(db, current_user.id)
     reasons = safety_reasons(db, latest_any) if latest_any is not None else []
-    response_text = run_insight_chat(keyword, payload.free_text, domain_scores, raw_indicators, trend,
-                                     safety_reasons=reasons)
-    return {"response": response_text, "keyword": keyword}
+    from app.services.xai import latest_explanation
+    areas = latest_explanation(db, current_user.id).get("_areas", [])
+    result = run_insight_chat(keyword, payload.free_text, domain_scores, raw_indicators, trend,
+                              safety_reasons=reasons, areas=areas)
+    return {**result, "keyword": keyword}
+
+
+@router.get("/explain")
+def explain_scores(
+    current_user: User = Depends(require_patient),
+    db: Session = Depends(get_db),
+):
+    """
+    Why each area scored what it did on the latest check-in: exact per-answer contributions
+    (safety answers are never named), what's helping, and whether the area should go to the
+    therapist rather than self-help tips.
+    """
+    from app.services.xai import latest_explanation
+    out = latest_explanation(db, current_user.id)
+    out.pop("_areas", None)
+    return out
 
 
 @router.get("/session/{session_id}/status", response_model=SessionStatusResponse)

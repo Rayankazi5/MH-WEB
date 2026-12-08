@@ -23,6 +23,15 @@ LEGACY_QUESTION_BANK = [
     {"key": "phq_9", "type": "phq9",  "text": "Thoughts that you would be better off dead or hurting yourself?", "scale": PHQ_SCALE},
 ]
 
+def answer_label(question_key: str, value) -> str:
+    """Display label for a 0–3 answer, worded the way that question was asked
+    (retired PHQ-9 items keep their original wording)."""
+    from app.engine.questionnaire_reference import ANSWER_LABELS
+    q = ALL_QUESTIONS.get(question_key) or {}
+    labels = (q.get("scale") or {}).get("labels") or ANSWER_LABELS
+    return labels[int(value)]
+
+
 # ── Current question bank ────────────────────────────────────────────────────
 # Every check-in question now comes from the reference questionnaire. The
 # patient's stage (app/engine/stages.py) decides which items are asked.

@@ -1,19 +1,19 @@
 from typing import List, Dict, Any, Callable
 
 from app.engine.questionnaire_reference import (
-    ANSWER_LABELS, MEALS_LOW, SAFETY_KEYS, SAFETY_LABELS, SLEEP_HIGH_HOURS, SLEEP_LOW_HOURS,
+    MEALS_LOW, SAFETY_KEYS, SAFETY_LABELS, SLEEP_HIGH_HOURS, SLEEP_LOW_HOURS, labels_for,
 )
 from app.services.mental_health_classifier import SUICIDAL_RISK_THRESHOLD
 
 _SELF_REPORT_SAFETY_KEYS = list(SAFETY_KEYS)
 
 
-def _answer_label(normalised: float) -> str:
-    return ANSWER_LABELS[max(0, min(3, round(normalised * 3)))]
+def _answer_label(key: str, normalised: float) -> str:
+    return labels_for(key)[max(0, min(3, round(normalised * 3)))]
 
 
 def _endorsed_safety_items(ind: dict) -> list[str]:
-    # Normalised 0–1; > 0 means anything above "Not at all".
+    # Normalised 0–1; > 0 means anything above "Never".
     return [k for k in _SELF_REPORT_SAFETY_KEYS if ind.get(k, 0) > 0]
 
 _Rule = dict[str, Any]
@@ -67,9 +67,9 @@ DISSONANCE_RULES: list[_Rule] = [
     {
         "flag_type": "self_reported_safety_concern",
         "condition": lambda ind: bool(_endorsed_safety_items(ind)),
-        # e.g. "Thoughts of hurting someone else: Several days; Feelings of hopelessness: Several days"
+        # e.g. "Thoughts of hurting someone else: Sometimes; Feelings of hopelessness: Sometimes"
         "self_report_val": lambda ind: "; ".join(
-            f"{SAFETY_LABELS[k]}: {_answer_label(ind[k])}" for k in _endorsed_safety_items(ind)
+            f"{SAFETY_LABELS[k]}: {_answer_label(k, ind[k])}" for k in _endorsed_safety_items(ind)
         ),
         "signal_val": lambda ind: "Patient self-reported " + " and ".join(
             {"ref_self_harm": "thoughts of self-harm", "ref_thoughts_harm_others": "thoughts of harming others",

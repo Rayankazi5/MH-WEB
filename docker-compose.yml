@@ -25,12 +25,15 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-insight}:${POSTGRES_PASSWORD:-insight_dev}@db:5432/${POSTGRES_DB:-insight_navigator}
       SECRET_KEY: ${SECRET_KEY:-dev_secret_key_change_in_production}
       ENVIRONMENT: ${ENVIRONMENT:-development}
+      MH_CLASSIFIER: ${MH_CLASSIFIER:-local}
     depends_on:
       db:
         condition: service_healthy
     volumes:
       - ./backend:/app
+      - hf_models:/models   # classifier weights survive container rebuilds
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
 volumes:
   postgres_data:
+  hf_models:

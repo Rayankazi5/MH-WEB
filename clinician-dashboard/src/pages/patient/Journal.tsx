@@ -48,11 +48,11 @@ export default function PatientJournal() {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
 
   useEffect(() => {
-    api.patient.journals().then(setEntries).catch(() => {})
+    api.patient.journals().then(setEntries).catch(() => { })
   }, [])
 
   const refreshEntries = () => {
-    api.patient.journals().then(setEntries).catch(() => {})
+    api.patient.journals().then(setEntries).catch(() => { })
   }
 
   const dateStr = new Date().toLocaleDateString('en-US', { weekday: 'long', day: 'numeric', month: 'long' })
@@ -68,7 +68,7 @@ export default function PatientJournal() {
       next.push({ from: 'bot', text: 'Thank you for sharing. Your journal has been saved.' })
       // save all user messages as one journal entry
       const body = next.filter(m => m.from === 'user').map(m => m.text).join('\n\n')
-      api.patient.submitJournal(body, 'chat').then(refreshEntries).catch(() => {})
+      api.patient.submitJournal(body, 'chat').then(refreshEntries).catch(() => { })
       setChatSaved(true)
     }
     setMsgs(next)

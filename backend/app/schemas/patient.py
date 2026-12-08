@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class JournalSubmitRequest(BaseModel):
@@ -17,7 +17,7 @@ class JournalEditRequest(BaseModel):
 
 class InsightRequest(BaseModel):
     keyword: Optional[str] = None   # one of: sleep, mood, anxiety, energy, social, overall
-    free_text: Optional[str] = None  # voice-to-vent free input
+    free_text: Optional[str] = Field(None, max_length=2000)  # voice-to-vent free input
 
 
 class HistoryPoint(BaseModel):

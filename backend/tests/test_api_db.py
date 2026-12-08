@@ -411,7 +411,7 @@ class TestBadgeAndAtRisk:
         assert w["risk"]["label"] == "Low" and w["risk"]["pct"] == 0
 
     def test_reported_self_harm_and_harm_to_others_is_s2_at_risk(self, client, db_session):
-        # The case reported: self-harm "More than half the days", harming others "Several days"
+        # The case reported: self-harm "Often", harming others "Sometimes"
         doc, p = make_user(client, "clinician"), make_user(client)
         full_checkin(client, p, {"ref_self_harm": 2, "ref_thoughts_harm_others": 1})
         w = wellbeing(client, p)
@@ -517,6 +517,19 @@ class TestSafetyReasons:
         full_checkin(client, p, answers)
         assert wellbeing(client, p)["safety_reasons"] == expected
 
+    # The classifier scores harm-to-others language as "suicide" too (it has no class for it)
+    @pytest.mark.parametrize("text,expected", [
+        ("I could hurt someone", ["others"]),         # keyword screen says others → not also self
+        ("I want to kill myself", ["self"]),
+        ("everything feels pointless lately", ["self"]),  # model only, no keyword hit → self
+    ])
+    def test_ml_flag_reason(self, client, db_session, monkeypatch, text, expected):
+        import app.services.mental_health_classifier as mhc
+        monkeypatch.setattr(mhc, "classify_mental_health_risk", lambda _t: {"suicidal": 0.97, "none": 0.03})
+        p = make_user(client)
+        full_checkin(client, p, {"subj_mind": text})
+        assert wellbeing(client, p)["safety_reasons"] == expected
+
     def test_reason_kept_after_edited_away(self, client, db_session):
         p = make_user(client)
         s = full_checkin(client, p, {"ref_thoughts_harm_others": 2})
@@ -607,12 +620,12 @@ class TestSpecificSafetyWording:
         doc, p = make_user(client, "clinician"), make_user(client)
         s = full_checkin(client, p, {"ref_thoughts_harm_others": 1, "ref_hopelessness": 1})
         f = flags(db_session, s["session_id"])["self_reported_safety_concern"]
-        assert f == "Thoughts of hurting someone else: Several days; Feelings of hopelessness: Several days"
+        assert f == "Thoughts of hurting someone else: Sometimes; Feelings of hopelessness: Sometimes"
         assert "ref_" not in f
         t = clinician_view(client, doc, p)
         assert t["safety_details"] == [
-            {"item": "ref_thoughts_harm_others", "label": "Thoughts of hurting someone else", "answer": "Several days"},
-            {"item": "ref_hopelessness", "label": "Feelings of hopelessness", "answer": "Several days"},
+            {"item": "ref_thoughts_harm_others", "label": "Thoughts of hurting someone else", "answer": "Sometimes"},
+            {"item": "ref_hopelessness", "label": "Feelings of hopelessness", "answer": "Sometimes"},
         ]
         signal = db_session.execute(text("SELECT signal_val FROM dissonance_flags WHERE session_id = :s AND flag_type = 'self_reported_safety_concern'"),
                                     {"s": s["session_id"]}).scalar()
@@ -622,7 +635,7 @@ class TestSpecificSafetyWording:
         doc, p = make_user(client, "clinician"), make_user(client)
         s = full_checkin(client, p, {"ref_self_harm": 2})
         f = flags(db_session, s["session_id"])["self_reported_safety_concern"]
-        assert f == "Feelings of wanting to harm themself: More than half the days"
+        assert f == "Feelings of wanting to harm themself: Often"
         details = clinician_view(client, doc, p)["safety_details"]
         assert [d["label"] for d in details] == ["Feelings of wanting to harm themself"]
 
@@ -634,4 +647,121 @@ class TestSpecificSafetyWording:
         submit(client, p, s["session_id"])
         d = clinician_view(client, doc, p)["safety_details"]
         assert len(d) == 1 and d[0]["item"] == "edited_safety_answer"
-        assert d[0]["answer"] == "Thoughts of hurting someone else: More than half the days"
+        assert d[0]["answer"] == "Thoughts of hurting someone else: Often"
+
+
+# ── XAI breakdown + scope guard through the real API ───────────────────────
+
+def explain(client, user):
+    r = client.get(f"{API}/patient/explain", headers=user["headers"])
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def insight(client, user, **body):
+    return client.post(f"{API}/patient/insights", headers=user["headers"], json=body)
+
+
+class TestExplainAPI:
+    def test_no_checkin_yet(self, client, db_session):
+        p = make_user(client)
+        assert explain(client, p) == {"session_date": None, "confidence": None, "at_risk": False, "areas": []}
+
+    def test_breakdown_adds_up_and_never_names_safety_items(self, client, db_session):
+        p = make_user(client)
+        full_checkin(client, p, {"ref_numb": 3, "ref_no_excitement": 2, "ref_hopelessness": 3,
+                                 "ref_self_harm": 1, "ref_thoughts_anxious": 1})
+        out = explain(client, p)
+        assert out["at_risk"] is True and out["confidence"] is not None
+        assert {a["guidance"] for a in out["areas"]} == {"therapist"}  # safety flag → therapist everywhere
+        mood = next(a for a in out["areas"] if a["area"] == "depressive")
+        shown = sum(d["points"] for d in mood["drivers"]) + mood["other_points"]
+        assert abs(shown - mood["score"]) <= 1.0 and mood["other_points"] > 0
+        body = str(out)
+        for key in ("ref_self_harm", "ref_hopelessness", "ref_thoughts_harm_others", "hopeless", "harming"):
+            assert key not in body
+
+    def test_matches_the_stored_scores(self, client, db_session):
+        p = make_user(client)
+        s = full_checkin(client, p, {"ref_thoughts_repetitive": 3, "ref_cant_change_behaviour": 1, "sleep_hours": 4})
+        stored = {r.domain: r.score for r in db_session.execute(
+            text("SELECT domain, score FROM domain_scores WHERE session_id = :s"), {"s": s["session_id"]}).all()}
+        for a in explain(client, p)["areas"]:
+            assert a["score"] == round(stored[a["area"]] * 100)
+
+    def test_patients_only_see_their_own_breakdown(self, client, db_session):
+        a, b = make_user(client), make_user(client)
+        full_checkin(client, a, {"ref_flashbacks": 3})
+        assert explain(client, b)["areas"] == []
+
+    def test_clinicians_cannot_call_the_patient_endpoint(self, client, db_session):
+        doc = make_user(client, role="clinician")
+        assert client.get(f"{API}/patient/explain", headers=doc["headers"]).status_code in (401, 403)
+
+    def test_unsubmitted_edits_never_leak_into_the_breakdown(self, client, db_session):
+        p = make_user(client)
+        s = full_checkin(client, p, {"ref_flashbacks": 0})
+        edit(client, p, s["session_id"])
+        answer(client, p, s["session_id"], "ref_flashbacks", 3)  # not resubmitted
+        for area in explain(client, p)["areas"]:
+            assert all(d["item"] != "ref_flashbacks" for d in area["drivers"])
+
+    def test_deleted_checkin_is_not_explained(self, client, db_session):
+        p = make_user(client)
+        s = full_checkin(client, p, {"ref_loneliness": 3})
+        assert client.delete(f"{API}/patient/session/{s['session_id']}", headers=p["headers"]).status_code == 204
+        assert explain(client, p)["areas"] == []
+
+
+class TestInsightScopeAPI:
+    @pytest.mark.parametrize("text,scope", [
+        ("Should I stop taking my meds?", "medication"),
+        ("Do I have bipolar disorder?", "diagnosis"),
+        ("which therapy is best for me", "treatment"),
+        ("I want to kill myself", "crisis"),
+    ])
+    def test_out_of_scope_and_crisis(self, client, db_session, text, scope):
+        p = make_user(client)
+        full_checkin(client, p)
+        r = insight(client, p, free_text=text).json()
+        assert r["scope"] == scope and r["ask_therapist"] is True
+
+    def test_everyday_vent_is_answered(self, client, db_session):
+        p = make_user(client)
+        full_checkin(client, p)
+        r = insight(client, p, free_text="Work was busy but I went for a walk").json()
+        assert r["scope"] is None and r["response"]
+
+    def test_vent_length_is_capped(self, client, db_session):
+        p = make_user(client)
+        assert insight(client, p, free_text="a" * 2001).status_code == 422
+        assert insight(client, p, free_text="a" * 2000).status_code == 200
+
+    def test_elevated_trauma_gets_therapist_not_tips(self, client, db_session):
+        p = make_user(client)
+        full_checkin(client, p, {"ref_flashbacks": 3, "ref_thoughts_scary": 2, "ref_thoughts_unwanted": 2})
+        r = insight(client, p, keyword="thoughts").json()
+        assert r["ask_therapist"] is True and "therapist" in r["response"]
+
+    def test_calm_week_still_gets_tips(self, client, db_session):
+        p = make_user(client)
+        full_checkin(client, p)
+        r = insight(client, p, keyword="sleep").json()
+        assert r["ask_therapist"] is False
+
+
+class TestWeeklyNarrativeAPI:
+    def test_weekly_summary_is_generated_without_any_llm(self, client, db_session):
+        from datetime import date, timedelta
+        from app.config import get_settings
+        p = make_user(client)
+        full_checkin(client, p, {"ref_numb": 3, "ref_no_excitement": 3, "ref_start_finish": 2, "sleep_hours": 4})
+        today = date.today()
+        r = client.post(f"{API}/internal/narrative/{p['id']}",
+                        params={"week_start": str(today - timedelta(days=today.weekday()))},
+                        headers={"X-Internal-Secret": get_settings().internal_secret})
+        assert r.status_code == 202, r.text
+        body = r.json()
+        assert body["status"] == "generated" and len(body["bullets"]) == 6
+        assert body["bullets"][0].startswith("[Depressive]") and body["bullets"][-1].startswith("[Behaviour]")
+        assert "1 unresolved flag(s)" in body["bullets"][-1]  # sleep under 5 h

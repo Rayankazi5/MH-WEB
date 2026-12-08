@@ -11,8 +11,9 @@ class Settings(BaseSettings):
     algorithm: str = "HS256"
     internal_secret: str = "dev_internal_secret_change_in_production"
     journal_encryption_key: str = ""  # base64-encoded 32 bytes
-    anthropic_api_key: str = ""
-    hf_api_token: str = ""  # Hugging Face Inference API token, for the mental-health risk classifier
+    # Mental-health risk classifier, run on this server: "local" (default) or "off".
+    # "off" suits small machines — scoring carries on without it.
+    mh_classifier: str = "local"
     privacy_enabled: bool = False
     privacy_epsilon: float = 1.0  # ε-DP budget; lower = more privacy, more noise
 

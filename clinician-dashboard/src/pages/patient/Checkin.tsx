@@ -8,7 +8,7 @@ type Answer = number | number[] | string
 
 type Phase = 'idle' | 'loading' | 'active' | 'submitting' | 'completing' | 'done' | 'already_done' | 'error'
 
-const PHQ_LABELS = ['Not at all', 'Several days', 'More than half the days', 'Nearly every day']
+const PHQ_LABELS = ['Never', '1–2 days', '3–5 days', 'Almost every day']
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 
 export default function Checkin() {

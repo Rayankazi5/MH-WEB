@@ -131,6 +131,37 @@ export interface DissonanceFlag {
 export interface InsightResponse {
   response: string
   keyword: string | null
+  // true when the reply points to the therapist instead of giving tips
+  ask_therapist: boolean
+  // 'crisis', an out-of-scope topic ('diagnosis' | 'medication' | 'treatment' | 'trauma_processing'), or null
+  scope: string | null
+}
+
+export interface AreaDriver {
+  item: string
+  label: string
+  answer: string | null
+  points: number          // this answer's exact share of the area score (0–100 scale)
+}
+
+export interface AreaExplanation {
+  area: string
+  label: string
+  score: number           // 0–100
+  level: 'low' | 'mild' | 'elevated' | 'high'
+  drivers: AreaDriver[]
+  other_points: number    // answers that aren't named back (e.g. safety questions)
+  helping: string[]       // answered "Never"
+  not_measured: number
+  guidance: 'self_help' | 'therapist'
+  guidance_reason: string | null
+}
+
+export interface Explanation {
+  session_date: string | null
+  confidence: number | null
+  at_risk: boolean
+  areas: AreaExplanation[]
 }
 
 export interface ProtectiveFactor {
@@ -325,6 +356,8 @@ export const api = {
 
     wellbeing: () => patientRequest<{ badge: string; at_risk: boolean; checked_in: boolean; risk: { pct: number | null; label: string; reason: string | null }; safety_reasons?: string[] }>('/patient/wellbeing'),
     history: () => patientRequest<{ domain: string; score: number; confidence: number; date: string }[]>('/patient/history'),
+
+    explain: () => patientRequest<Explanation>('/patient/explain'),
 
     insight: (body: { keyword?: string; free_text?: string }) =>
       patientRequest<InsightResponse>('/patient/insights', { method: 'POST', body: JSON.stringify(body) }),

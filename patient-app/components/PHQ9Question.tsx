@@ -7,7 +7,7 @@ interface Props {
   onAnswer: (value: number, rtMs: number) => void
 }
 
-const DEFAULT_LABELS = ['Not at all', 'Several days', 'More than half the days', 'Nearly every day']
+const DEFAULT_LABELS = ['Never', '1–2 days', '3–5 days', 'Almost every day']
 
 export function PHQ9Question({ question, onAnswer }: Props) {
   const startedAt = useRef(Date.now())

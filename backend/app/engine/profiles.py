@@ -3,20 +3,20 @@ Patient types, identified from the reference questionnaire.
 
 Each type is a weighted average of the questionnaire items that describe it
 (weights in app/engine/weights.json), on a 0–1 scale where 1 means every item
-was answered "Nearly every day". A type is "elevated" once its score reaches
-ELEVATED_THRESHOLD (an average of "Several days" or more).
+was answered with the top option. A type is "elevated" once its score reaches
+ELEVATED_THRESHOLD (an average of the second option, "Sometimes", or more).
 
   primary    – the highest elevated type, or "low_concern" if none is elevated
   joint      – elevated types within JOINT_MARGIN of the highest; shown together
                ("A + B", or "Mixed" for three or more) instead of picking one
   secondary  – the other elevated types, highest first
   at_risk    – any safety item (self-harm, harm to others, hopelessness)
-               answered above "Not at all", or risk language in a free-text
+               answered above "Never", or risk language in a free-text
                answer; shown above the type, always
 """
 from __future__ import annotations
 
-from app.engine.questionnaire_reference import ANSWER_LABELS, SAFETY_KEYS, SAFETY_LABELS
+from app.engine.questionnaire_reference import SAFETY_KEYS, SAFETY_LABELS, labels_for
 
 PROFILE_KEYS = ["depressive", "anxious", "obsessive", "trauma", "interpersonal"]
 
@@ -42,7 +42,7 @@ PROFILE_DESCRIPTIONS = {
     "mixed": "Three or more types are elevated to a similar degree.",
 }
 
-ELEVATED_THRESHOLD = 0.33   # "Several days" on every item of a type = 0.333 → elevated
+ELEVATED_THRESHOLD = 0.33   # second option ("Sometimes" / "1–2 days") on every item of a type = 0.333 → elevated
 JOINT_MARGIN = 0.05         # types within 5 points of the top are joint main types
 
 # Flags on a check-in that also mark the patient at risk
@@ -187,6 +187,8 @@ def safety_reasons(db, session) -> list:
     from app.models.flag import DissonanceFlag
 
     reasons = set()
+    ml_flag = False
+    keyword_self = keyword_others = False
     for flag_type, text in (
         db.query(DissonanceFlag.flag_type, DissonanceFlag.self_report_val)
         .filter(
@@ -201,19 +203,27 @@ def safety_reasons(db, session) -> list:
             # current flags use the question wording; older ones listed the question keys
             reasons |= {r for k, r in _ITEM_REASON.items() if k in text or SAFETY_LABELS[k] in text}
         elif flag_type == "free_text_risk_language":
-            if "harming themself" in text:
+            keyword_self = "harming themself" in text
+            keyword_others = "harming others" in text
+            if keyword_self:
                 reasons.add("self")
-            if "harming others" in text:
+            if keyword_others:
                 reasons.add("others")
         elif flag_type == "ml_suicidal_risk_signal":
-            reasons.add("self")
+            ml_flag = True
+    # The classifier has no "harming others" class, so it scores harm-to-others language as
+    # "suicide" too. When the keyword screen has already placed the text as about harming
+    # others (and not themself), don't also tell the patient it was about self-harm.
+    # The ML flag itself is still shown to the clinician either way.
+    if ml_flag and not (keyword_others and not keyword_self):
+        reasons.add("self")
     return [r for r in ("self", "others", "hopeless") if r in reasons]
 
 
 def safety_details_for(db, session) -> list[dict]:
     """
     Clinician-facing detail for the At risk banner: which question, and the answer given.
-    e.g. [{"label": "Thoughts of hurting someone else", "answer": "Several days"}]
+    e.g. [{"label": "Thoughts of hurting someone else", "answer": "Sometimes"}]
     """
     from app.models.flag import DissonanceFlag
     from app.models.session import QuestionnaireResponse
@@ -243,13 +253,13 @@ def safety_details_for(db, session) -> list[dict]:
             except (TypeError, ValueError):
                 continue
             if v > 0:
-                current.append({"item": k, "label": SAFETY_LABELS[k], "answer": ANSWER_LABELS[min(v, 3)]})
+                current.append({"item": k, "label": SAFETY_LABELS[k], "answer": labels_for(k)[min(v, 3)]})
         if current:
             details += current
         else:  # reported, then edited away — show what was originally reported
             original = (by_type["self_reported_safety_concern"].self_report_val or "")
             original = original.replace(EDITED_NOTE, "").replace(DELETED_NOTE, "").strip()
-            details.append({"item": "edited_safety_answer", "label": "Originally reported (patient later changed it to “Not at all”)",
+            details.append({"item": "edited_safety_answer", "label": "Originally reported (patient later changed it to “Never”)",
                             "answer": original})
     for t in ("free_text_risk_language", "ml_suicidal_risk_signal"):
         if t in by_type:
@@ -334,7 +344,7 @@ def patient_badge(db, patient_id) -> dict:
 
 
 def protective_factors(response_map: dict) -> list[dict]:
-    """Strengths from one check-in's raw answers (0 = "Not at all" is the healthy end)."""
+    """Strengths from one check-in's raw answers (0 = "Never" is the healthy end)."""
     factors = []
 
     def num(key):
@@ -353,7 +363,6 @@ def protective_factors(response_map: dict) -> list[dict]:
         strength = "strong" if meals >= 2.5 else "moderate" if meals >= 1.5 else "low"
         factors.append({"label": "Meals per day", "value": f"{meals:g}", "strength": strength, "icon": "🍽️"})
 
-    labels = ["Not at all", "Several days", "More than half the days", "Nearly every day"]
     for key, label, icon in [
         ("ref_no_one_to_rely_on", "Has someone to rely on", "🤝"),
         ("ref_no_excitement", "Finds things exciting", "✨"),
@@ -363,5 +372,5 @@ def protective_factors(response_map: dict) -> list[dict]:
         if v is None:
             continue
         strength = "strong" if v == 0 else "moderate" if v == 1 else "low"
-        factors.append({"label": label, "value": f"Struggles: {labels[min(int(v), 3)].lower()}" if v else "Yes", "strength": strength, "icon": icon})
+        factors.append({"label": label, "value": f"Struggles: {labels_for(key)[min(int(v), 3)].lower()}" if v else "Yes", "strength": strength, "icon": icon})
     return factors

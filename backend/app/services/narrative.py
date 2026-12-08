@@ -1,88 +1,72 @@
 import json
-import re
 from datetime import date, timedelta
 from typing import Optional
 
 from app.engine.profiles import PROFILE_KEYS
 
-SYSTEM_PROMPT = """You are a clinical documentation assistant supporting a licensed mental health clinician.
-Your role is to summarise one week of a patient's behavioral and self-report data into a structured History of Present Illness (HPI) format.
+# Weekly clinician summary in HPI-style bullets, built from the week's data with fixed
+# templates (no LLM): same input always gives the same text, nothing leaves the server,
+# and raw journal text is never used — only scores, keyword-cluster frequencies and flags.
 
-STRICT RULES:
-1. Output ONLY a JSON object with a single key "bullets" containing an array of 5-6 strings.
-2. Each bullet must begin with a label in brackets: [Depressive], [Anxious], [Obsessive], [Trauma], [Interpersonal], [Behaviour]. The first four-five bullets cover the patient-type scores; [Behaviour] covers sleep, meals and engagement.
-3. Write in neutral, third-person clinical language. No diagnosis. No prediction. Use phrases like "Patient reported...", "Data indicates...", "Clinician attention advised..."
-4. Do NOT reproduce any raw journal text verbatim.
-5. Do NOT include any disclaimers, preambles, or keys other than "bullets".
-6. If data for a domain is insufficient, write: "[Domain] Insufficient data this week."
-7. Flag abstained sessions explicitly: "Scoring withheld for N sessions due to data quality."
-
-OUTPUT FORMAT (strict JSON, no markdown):
-{"bullets": ["[Depressive] ...", "[Anxious] ...", "[Obsessive] ...", "[Trauma] ...", "[Interpersonal] ...", "[Behaviour] ..."]}"""
-
-
-def _build_user_prompt(ctx: dict) -> str:
-    domain_lines = json.dumps(ctx["domain_scores"], indent=2)
-    theme_lines = "\n".join(
-        f'  - {k.replace("journal_", "").replace("_", " ").title()} cluster: {v:.2f} frequency'
-        for k, v in ctx["journal_themes"].items()
-    ) or "  None"
-    flag_lines = "\n".join(
-        f'  - [{f["severity"].upper()}] {f["flag_type"]}: {f["self_report_val"]} / {f["signal_val"]}'
-        for f in ctx["dissonance_flags"]
-    ) or "  None"
-    avg_rt = ctx.get("avg_rt_ms")
-    rt_note = f"{avg_rt:,}ms" if avg_rt else "N/A"
-
-    return f"""Generate an HPI summary for the following patient data.
-
-WEEK: {ctx["week_start"]} to {ctx["week_end"]}
-SESSIONS COMPLETED: {ctx["completed"]} of {ctx["expected"]}
-SESSIONS ABSTAINED: {ctx["abstained"]}
-
-PATIENT-TYPE SCORES (0.0 = low concern, 1.0 = high concern; elevated at 0.33+):
-{domain_lines}
-
-JOURNAL THEMES (keyword clusters — not verbatim text):
-{theme_lines}
-
-DISSONANCE FLAGS THIS WEEK:
-{flag_lines}
-
-AVERAGE RESPONSE TIME: {rt_note}"""
+_BULLET_LABELS = {
+    "depressive": "Depressive", "anxious": "Anxious", "obsessive": "Obsessive",
+    "trauma": "Trauma", "interpersonal": "Interpersonal",
+}
+_LEVELS = [(0.15, "low"), (0.33, "mild"), (0.6, "elevated")]  # else "high"
+_THEME_NAMES = {
+    "journal_isolation": "isolation", "journal_work_stress": "work stress",
+    "journal_sleep_disruption": "sleep disruption", "journal_anxiety": "anxiety",
+    "journal_low_mood": "low mood",
+}
 
 
-def parse_narrative(raw: str) -> list[str]:
-    cleaned = re.sub(r"```json|```", "", raw).strip()
-    try:
-        parsed = json.loads(cleaned)
-        bullets = parsed.get("bullets", [])
-        assert isinstance(bullets, list)
-        assert 5 <= len(bullets) <= 6
-        assert all(isinstance(b, str) and b.startswith("[") for b in bullets)
-        return bullets
-    except (json.JSONDecodeError, AssertionError):
-        return ["[System] Narrative generation failed. Manual review required."]
+def _level(score: float) -> str:
+    for upper, name in _LEVELS:
+        if score < upper:
+            return name
+    return "high"
+
+
+def _domain_bullet(domain: str, info: Optional[dict]) -> str:
+    label = _BULLET_LABELS[domain]
+    if not info or info.get("mean") is None:
+        return f"[{label}] Insufficient data this week."
+    mean, trend = float(info["mean"]), info.get("trend") or "insufficient data"
+    level = _level(mean)
+    trend_text = "no prior week to compare" if trend == "insufficient data" else f"trend {trend}"
+    text = f"[{label}] Data indicates {level} concern this week (mean {mean:.2f}; {trend_text})."
+    if level in ("elevated", "high") or trend == "worsening":
+        text += " Clinician attention advised."
+    return text
+
+
+def _behaviour_bullet(ctx: dict) -> str:
+    parts = [f"Patient completed {ctx.get('completed', 0)} of {ctx.get('expected', 7)} scored check-ins."]
+    if ctx.get("abstained"):
+        parts.append(f"Scoring withheld for {ctx['abstained']} sessions due to data quality.")
+    themes = sorted(
+        ((k, v) for k, v in (ctx.get("journal_themes") or {}).items() if k in _THEME_NAMES and v > 0),
+        key=lambda kv: -kv[1],
+    )[:3]
+    if themes:
+        parts.append("Journal themes: " + ", ".join(f"{_THEME_NAMES[k]} ({v:.2f})" for k, v in themes) + ".")
+    flags = ctx.get("dissonance_flags") or []
+    if flags:
+        high = sum(1 for f in flags if f.get("severity") == "high")
+        kinds = sorted({str(f.get("flag_type", "")).replace("_", " ") for f in flags})
+        parts.append(f"{len(flags)} unresolved flag(s), {high} high severity: {', '.join(kinds)}.")
+    else:
+        parts.append("No unresolved flags.")
+    if ctx.get("avg_rt_ms"):
+        parts.append(f"Average response time {ctx['avg_rt_ms']:,} ms.")
+    return "[Behaviour] " + " ".join(parts)
 
 
 def generate_narrative(ctx: dict) -> tuple[list[str], str]:
-    try:
-        import anthropic  # type: ignore
-        from app.config import get_settings
-        settings = get_settings()
-        client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
-        message = client.messages.create(
-            model="claude-sonnet-4-20250514",
-            max_tokens=600,
-            temperature=0.2,
-            system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": _build_user_prompt(ctx)}],
-        )
-        raw = message.content[0].text
-        return parse_narrative(raw), raw
-    except ImportError:
-        raw = '{"bullets": ["[System] Narrative service unavailable — anthropic package not installed."]}'
-        return parse_narrative(raw), raw
+    """(bullets, audit record). The audit record is the bullets as JSON."""
+    scores = ctx.get("domain_scores") or {}
+    bullets = [_domain_bullet(d, scores.get(d)) for d in PROFILE_KEYS] + [_behaviour_bullet(ctx)]
+    return bullets, json.dumps({"bullets": bullets, "generator": "rule-based"})
 
 
 def build_narrative_context(db, patient_id, week_start: date) -> Optional[dict]:

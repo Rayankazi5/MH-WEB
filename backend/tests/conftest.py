@@ -48,9 +48,9 @@ TEST_DATABASE_URL = _test_database_url()
 if TEST_DATABASE_URL:
     os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ.setdefault("SECRET_KEY", "test-secret-key")
-# Never call external services from tests
-os.environ["HF_API_TOKEN"] = ""
-os.environ["ANTHROPIC_API_KEY"] = ""
+# Never call external services or load the 1.4 GB classifier from tests; its own
+# tests (test_mh_classifier.py) cover it with stand-ins
+os.environ["MH_CLASSIFIER"] = "off"
 
 
 def pytest_configure(config):

@@ -11,7 +11,10 @@ pydantic-settings==2.5.2
 python-dotenv==1.0.1
 cryptography==43.0.1
 vaderSentiment==3.3.2
-anthropic==0.39.0
 APScheduler==3.10.4
 numpy==1.26.4
 httpx==0.28.1
+# Mental-health risk classifier, run locally (app/services/mental_health_classifier.py).
+# Docker installs the CPU-only torch build first — see Dockerfile.
+torch>=2.2,<2.9
+transformers>=4.44,<5

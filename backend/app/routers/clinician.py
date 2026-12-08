@@ -286,11 +286,10 @@ def patient_sessions(
     current_user: User = Depends(require_clinician),
     db: Session = Depends(get_db),
 ):
-    from app.engine.questions import ALL_QUESTIONS
+    from app.engine.questions import ALL_QUESTIONS, answer_label as label_for
     from app.services.encryption import decrypt
     _assert_linked(db, current_user.id, patient_id)
 
-    PHQ_LABELS = ["Not at all", "Several days", "More than half the days", "Nearly every day"]
     DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     question_map = ALL_QUESTIONS
 
@@ -334,7 +333,7 @@ def patient_sessions(
                 answer_label = raw_value or "(no answer)"
             elif q_type in ("phq9", "likert"):
                 try:
-                    answer_label = PHQ_LABELS[int(r.raw_value)]
+                    answer_label = label_for(r.question_key, r.raw_value)
                 except (IndexError, TypeError, ValueError):
                     answer_label = str(r.raw_value)
             elif q_type == "calendar":

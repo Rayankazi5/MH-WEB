@@ -1,24 +1,12 @@
 """
 Guardrailed insight chat — Section 4 of the algorithmic spec.
 Keyword-driven navigation grounded entirely in the patient's own scoring data.
-Claude is constrained to 3-4 sentences and one actionable suggestion per response.
+Replies are built from fixed templates (no LLM): every sentence is traceable to the
+patient's data, nothing leaves the server, and out-of-scope or crisis messages are
+handled by app/services/scope_guard.py before anything else.
 """
 from __future__ import annotations
 from typing import Optional
-
-INSIGHT_SYSTEM_PROMPT = """You are a warm, supportive wellness companion helping a user understand patterns in their own behavioral data from a mental health tracking app.
-
-STRICT RULES:
-1. You are NOT a therapist. Never attempt diagnosis, clinical interpretation, or treatment advice.
-2. Ground EVERY statement in the specific data provided in the user message. Do not add speculation or general wellness advice not supported by the data.
-3. Use warm, first-person-supportive language directed at the user ("Your data shows...", "It looks like this week...", "You seem to have...").
-4. Keep the response to exactly 3-4 sentences.
-5. End with one gentle, concrete, actionable suggestion directly tied to the data.
-6. If data for the requested area is insufficient or absent, acknowledge that warmly and suggest completing more check-ins.
-7. Never use clinical jargon (no "depressive symptoms", "anxiety disorder", "pathology"). Use plain everyday language.
-8. Never mention scores, weights, percentages, or model internals. Translate numbers into natural observations.
-9. Never reveal that you are an AI language model or describe the underlying system.
-"""
 
 # Maps user-facing keyword to the relevant patient-type scores and questionnaire items.
 # Safety items are deliberately not described back to the patient here.
@@ -107,8 +95,6 @@ def safety_note(reasons) -> Optional[str]:
     return (f"If you're {' or '.join(parts)}, please reach out to your clinician or a local crisis "
             "line right away — you don't have to handle this alone.")
 
-# Answer labels for the 0–3 questionnaire items, as read back to the patient
-PHQ_LABELS = ["not at all", "on several days", "more than half the days", "nearly every day"]
 
 
 def _describe_score(score: float, domain: str) -> str:
@@ -148,59 +134,13 @@ def _describe_indicator(key: str, value) -> Optional[str]:
             return None
     if key in ITEM_PHRASES and value is not None:
         try:
+            from app.engine.questionnaire_reference import labels_for
             idx = int(value)
             if 1 <= idx <= 3:
-                return f"{ITEM_PHRASES[key]} {PHQ_LABELS[idx]}"
+                return f"{ITEM_PHRASES[key]} ({labels_for(key)[idx].lower()})"
         except (TypeError, ValueError):
             return None
     return None
-
-
-def build_insight_prompt(keyword: str, domain_scores: dict, indicators: dict, trend: Optional[str]) -> str:
-    config = KEYWORD_CONFIG.get(keyword, KEYWORD_CONFIG["overall"])
-    topic = config["label"]
-
-    domain_descriptions = [
-        _describe_score(domain_scores.get(d, 0.0), d)
-        for d in config["domains"]
-        if d in domain_scores
-    ]
-
-    indicator_descriptions = [
-        desc
-        for k in config["indicators"]
-        if k in indicators and (desc := _describe_indicator(k, indicators[k])) is not None
-    ]
-
-    domain_text = "; ".join(domain_descriptions) if domain_descriptions else "insufficient data available"
-    indicator_text = ", ".join(indicator_descriptions) if indicator_descriptions else "no specific indicators recorded"
-    trend_text = f" The trend compared to last week is: {trend}." if trend else ""
-
-    return (
-        f"The user wants to understand: {topic}.\n\n"
-        f"AREA SUMMARY: {domain_text}.{trend_text}\n"
-        f"SPECIFIC INDICATORS (raw values — treat these as the ground truth for actual quality): {indicator_text}.\n\n"
-        f"When domain summary and specific indicators conflict, always trust the specific indicators. "
-        f"Provide a warm, data-grounded 3-4 sentence insight about the user's {topic.lower()} patterns "
-        f"based strictly on the above data. End with one actionable suggestion."
-    )
-
-
-def build_vent_prompt(free_text: str, domain_scores: dict) -> str:
-    if not domain_scores:
-        return (
-            f"The user has shared the following: \"{free_text}\"\n\n"
-            "No scoring data is available. Respond warmly and empathetically in 3-4 sentences. "
-            "Acknowledge what they shared and offer one gentle suggestion."
-        )
-    most_strained = max(domain_scores, key=domain_scores.get)
-    context = _describe_score(domain_scores[most_strained], most_strained)
-    return (
-        f"The user has shared the following in their own words: \"{free_text}\"\n\n"
-        f"Their data context (do not quote directly): {context}.\n\n"
-        "Respond warmly and empathetically in 3-4 sentences, acknowledging what they shared "
-        "and connecting it gently to their data if appropriate. End with one supportive suggestion."
-    )
 
 
 _SUGGESTIONS = {
@@ -269,8 +209,12 @@ def _indicator_concern_score(keyword: str, indicators: dict) -> float:
     return sum(concerns) / len(concerns) if concerns else 0.0
 
 
+THERAPIST_LINE = ("This is an area worth talking through with your therapist rather than tackling with "
+                  "general tips — they can help you make sense of it.")
+
+
 def _rule_based_insight(keyword: str, domain_scores: dict, indicators: dict,
-                        trend: Optional[str]) -> str:
+                        trend: Optional[str], therapist: bool = False) -> str:
     kw = keyword if keyword in KEYWORD_CONFIG else "overall"
     config = KEYWORD_CONFIG[kw]
     relevant_domains = [d for d in config["domains"] if d in domain_scores]
@@ -306,6 +250,8 @@ def _rule_based_insight(keyword: str, domain_scores: dict, indicators: dict,
     indicator_concern = _indicator_concern_score(kw, indicators)
     effective_score = max(avg_score, indicator_concern)
 
+    if therapist:
+        return main + " " + THERAPIST_LINE
     suggestions = _SUGGESTIONS.get(kw, _SUGGESTIONS["overall"])
     if effective_score >= 0.55:
         tip = suggestions[2]
@@ -345,45 +291,53 @@ def _reasons_from_answers(indicators: dict) -> list:
     return out
 
 
+def therapist_mode(keyword: Optional[str], areas: Optional[list]) -> Optional[str]:
+    """Why this keyword's areas should go to the therapist instead of tips, or None."""
+    kw = keyword if keyword in KEYWORD_CONFIG else "overall"
+    relevant = set(KEYWORD_CONFIG[kw]["domains"])
+    for a in areas or []:
+        if a.get("area") in relevant and a.get("guidance") == "therapist":
+            return a.get("guidance_reason") or "this area"
+    return None
+
+
+def _data_hint(areas: Optional[list]) -> Optional[str]:
+    top = next((a for a in areas or [] if a.get("level") in ("elevated", "high")), None)
+    if top is None:
+        return None
+    return f"your recent check-ins show the most strain around {top['label'].lower()}"
+
+
 def run_insight_chat(keyword: Optional[str], free_text: Optional[str],
                      domain_scores: dict, indicators: dict, trend: Optional[str],
-                     safety_reasons: Optional[list] = None) -> str:
-    """safety_reasons: from the patient's unresolved safety flags; falls back to the raw answers."""
-    response = _run_insight_chat(keyword, free_text, domain_scores, indicators, trend)
+                     safety_reasons: Optional[list] = None, areas: Optional[list] = None) -> dict:
+    """
+    safety_reasons: from the patient's unresolved safety flags; falls back to the raw answers.
+    areas: per-area explanations (app/services/xai.py), for the therapist-only rule.
+    Returns {"response", "ask_therapist", "scope"} — scope is "crisis", an out-of-scope
+    topic, or None.
+    """
+    from app.services import scope_guard
+
+    if free_text:
+        scope = scope_guard.check_request(free_text)
+        if scope == "crisis":
+            return {"response": scope_guard.CRISIS_REPLY, "ask_therapist": True, "scope": "crisis"}
+        if scope:
+            return {"response": scope_guard.therapist_reply(scope, _data_hint(areas)),
+                    "ask_therapist": True, "scope": scope}
+
+    defer = None if free_text else therapist_mode(keyword, areas)
+    response = _run_insight_chat(keyword, free_text, domain_scores, indicators, trend, therapist=bool(defer))
     note = safety_note(safety_reasons if safety_reasons is not None else _reasons_from_answers(indicators))
     if note:
         response = response.rstrip() + "\n\n" + note
-    return response
+    return {"response": response, "ask_therapist": bool(defer or note), "scope": None}
 
 
 def _run_insight_chat(keyword: Optional[str], free_text: Optional[str],
-                      domain_scores: dict, indicators: dict, trend: Optional[str]) -> str:
-    from app.config import get_settings
-    settings = get_settings()
-    kw = keyword or "overall"
-
-    # Try Claude if API key is configured
-    if settings.anthropic_api_key:
-        try:
-            import anthropic
-            client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
-            user_content = (
-                build_vent_prompt(free_text, domain_scores)
-                if free_text
-                else build_insight_prompt(kw, domain_scores, indicators, trend)
-            )
-            message = client.messages.create(
-                model="claude-sonnet-4-6",
-                max_tokens=300,
-                temperature=0.4,
-                system=INSIGHT_SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": user_content}],
-            )
-            return message.content[0].text.strip()
-        except Exception:
-            pass  # fall through to rule-based
-
-    # Rule-based fallback — always produces a real insight
+                      domain_scores: dict, indicators: dict, trend: Optional[str],
+                      therapist: bool = False) -> str:
     if free_text:
         return _rule_based_vent(free_text, domain_scores)
-    return _rule_based_insight(kw, domain_scores, indicators, trend)
+    return _rule_based_insight(keyword or "overall", domain_scores, indicators, trend, therapist=therapist)
