@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom'
 import type { ClinicalReport } from '../services/api'
 import { TYPE_KEYS, TYPE_LABELS as DOMAIN_LABELS } from './PatientType'
 
@@ -41,13 +42,25 @@ export function ReportModal({ report, onClose }: { report: ClinicalReport; onClo
     weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
   })
 
-  return (
-    <div style={overlay} onClick={e => { if (e.target === e.currentTarget) onClose() }}>
-      <div style={modal}>
+  // The browser uses the page title as the default "Save as PDF" file name
+  const print = () => {
+    const previous = document.title
+    document.title = `Clinical report – ${report.patient_name} – ${report.period_end}`
+    const restore = () => { document.title = previous; window.removeEventListener('afterprint', restore) }
+    window.addEventListener('afterprint', restore)
+    window.print()
+  }
+
+  // Rendered straight into <body> (not inside #root) so the print stylesheet can hide the
+  // app and keep only the report.
+  return createPortal(
+    <div className="print-root" style={overlay} onClick={e => { if (e.target === e.currentTarget) onClose() }}
+         role="dialog" aria-modal="true" aria-label={`Clinical report for ${report.patient_name}`}>
+      <div className="print-modal" style={modal}>
 
         {/* Print-hidden controls */}
         <div style={controls} className="no-print">
-          <button onClick={() => window.print()} style={btnSecondary}>Print / Save PDF</button>
+          <button onClick={print} style={btnSecondary}>Print / Save PDF</button>
           <button onClick={onClose} style={btnClose}>✕ Close</button>
         </div>
 
@@ -88,7 +101,7 @@ export function ReportModal({ report, onClose }: { report: ClinicalReport; onClo
               const note = report.domain_notes?.[d]
               if (!info && !note) return null
               return (
-                <div key={d} style={domainCard}>
+                <div key={d} style={domainCard} className="print-keep">
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                     <span style={{ fontSize: '0.8125rem', fontWeight: 600, color: '#374151' }}>
                       {DOMAIN_LABELS[d] ?? d}
@@ -157,12 +170,26 @@ export function ReportModal({ report, onClose }: { report: ClinicalReport; onClo
 
       <style>{`
         @media print {
-          body > * { display: none !important; }
-          .print-modal { display: block !important; }
+          @page { margin: 14mm; }
+          html, body { background: #fff !important; height: auto !important; overflow: visible !important; }
+          /* hide the app (#root) and anything else; keep only the report */
+          body > *:not(.print-root) { display: none !important; }
+          .print-root {
+            position: static !important; inset: auto !important; display: block !important;
+            background: none !important; padding: 0 !important; overflow: visible !important;
+          }
+          .print-modal {
+            max-width: none !important; width: 100% !important; padding: 0 !important;
+            border-radius: 0 !important; box-shadow: none !important;
+          }
           .no-print { display: none !important; }
+          .print-root section, .print-keep { break-inside: avoid; page-break-inside: avoid; }
+          .print-root h2 { break-after: avoid; page-break-after: avoid; }
+          .print-root * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
         }
       `}</style>
-    </div>
+    </div>,
+    document.body,
   )
 }
 
